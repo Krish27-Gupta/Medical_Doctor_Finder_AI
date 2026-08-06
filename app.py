@@ -314,10 +314,10 @@ with tab1:
                 for step in booking_agent(specialist, query["city"]):
                     st.markdown(f"- {step}")
 
-                if coords:
-                    st.subheader("🗺️ Map")
-                    m = map_agent(query["city"], coords)
-                    components.html(m._repr_html_(), height=400)
+                # if coords:
+                #     st.subheader("🗺️ Map")
+                #     m = map_agent(query["city"], coords)
+                #     components.html(m._repr_html_(), height=400)
 
                 st.subheader("📄 Export Report")
                 pdf_buffer = export_pdf(recommendation)
