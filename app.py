@@ -1,0 +1,371 @@
+
+import os
+import io
+
+import streamlit as st
+import pandas as pd
+import folium
+import streamlit.components.v1 as components
+
+# ────────────────────────────────────────────────────────────────────────
+# Page setup
+# ────────────────────────────────────────────────────────────────────────
+st.set_page_config(page_title="Medical Doctor Finder", page_icon="🏥", layout="centered")
+
+st.title("🏥 Medical Appointment & Doctor Finder Assistant")
+st.caption("Symptom → Specialist → Search → Compare → Recommend → Book. Educational project, not medical advice.")
+
+# ────────────────────────────────────────────────────────────────────────
+# Sidebar — API keys
+# ────────────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("🔑 API Keys")
+    gemini_key = st.text_input("Gemini API Key", type="password", help="Get one free at https://aistudio.google.com/apikey")
+    tavily_key = st.text_input("Tavily API Key", type="password", help="Get one free at https://tavily.com")
+    st.caption("Keys are only kept in this browser session and are never saved to disk.")
+    st.divider()
+    st.caption("⚠️ Educational project only — not a substitute for professional medical advice.")
+
+keys_ready = bool(gemini_key) and bool(tavily_key)
+if not keys_ready:
+    st.info("👈 Enter your Gemini and Tavily API keys in the sidebar to get started.")
+
+# ────────────────────────────────────────────────────────────────────────
+# Lazy imports of things that need the API keys / are heavy
+# ────────────────────────────────────────────────────────────────────────
+@st.cache_resource(show_spinner=False)
+def get_llm(_gemini_key):
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    return ChatGoogleGenerativeAI(
+        model="gemini-3.5-flash-lite",
+        google_api_key=_gemini_key
+    )
+
+
+@st.cache_resource(show_spinner=False)
+def get_tavily_client(_tavily_key):
+    from tavily import TavilyClient
+    return TavilyClient(api_key=_tavily_key)
+
+
+@st.cache_resource(show_spinner=False)
+def get_geolocator():
+    from geopy.geocoders import Nominatim
+    return Nominatim(user_agent="medical_ai_streamlit")
+
+
+def extract_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        )
+    return str(content)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 1 — Query Agent
+# ────────────────────────────────────────────────────────────────────────
+def query_agent(symptom, city, budget):
+    return {
+        "symptom": symptom.lower().strip(),
+        "city": city.title().strip(),
+        "budget": budget,
+    }
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 2 — Symptom Agent
+# ────────────────────────────────────────────────────────────────────────
+SPECIALISTS = {
+    "fever": "General Physician", "cold": "General Physician",
+    "cough": "General Physician", "flu": "General Physician",
+    "headache": "Neurologist", "migraine": "Neurologist",
+    "skin allergy": "Dermatologist", "rash": "Dermatologist",
+    "acne": "Dermatologist", "eczema": "Dermatologist",
+    "chest pain": "Cardiologist", "heart pain": "Cardiologist",
+    "eye pain": "Ophthalmologist", "blurred vision": "Ophthalmologist",
+    "tooth pain": "Dentist", "gum pain": "Dentist",
+    "stomach pain": "Gastroenterologist", "acidity": "Gastroenterologist",
+    "back pain": "Orthopedic", "joint pain": "Orthopedic", "knee pain": "Orthopedic",
+}
+
+
+def symptom_agent(symptom):
+    return SPECIALISTS.get(symptom.lower().strip(), "General Physician")
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 3 — Search / Places Agent (Tavily)
+# ────────────────────────────────────────────────────────────────────────
+def places_agent(specialist, city, tavily_client, geolocator):
+    location = geolocator.geocode(city)
+    if not location:
+        return [], None
+
+    query = f"Best {specialist} hospitals and doctors in {city}"
+    response = tavily_client.search(query=query, max_results=5)
+
+    results = []
+    for item in response.get("results", []):
+        results.append({
+            "Name": item.get("title", "N/A"),
+            "Rating": "N/A",
+            "Address": city,
+            "URL": item.get("url", ""),
+            "Content": item.get("content", ""),
+        })
+    return results, (location.latitude, location.longitude)
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 5 & 6 — Comparison / Recommendation chains (built once LLM is ready)
+# ────────────────────────────────────────────────────────────────────────
+def build_chains(llm):
+    from langchain_core.prompts import ChatPromptTemplate
+    from langchain_core.runnables import RunnableLambda
+
+    comparison_prompt = ChatPromptTemplate.from_template("""
+Compare these hospitals and doctors.
+
+{hospitals_table}
+
+Return:
+- Best Hospital
+- Comparison Table
+- Advantages
+- Disadvantages
+- Recommendation
+
+Only use the provided information.
+""")
+    comparison_chain = comparison_prompt | llm | RunnableLambda(lambda msg: extract_text(msg.content))
+
+    recommendation_prompt = ChatPromptTemplate.from_template("""
+Healthcare Report
+
+{report}
+
+Budget: ₹{budget}
+
+Specialist: {specialist}
+
+Recommend the best hospital.
+
+Mention affordability.
+
+Add a disclaimer that this is not professional medical advice.
+""")
+    recommendation_chain = recommendation_prompt | llm | RunnableLambda(lambda msg: extract_text(msg.content))
+
+    return comparison_chain, recommendation_chain
+
+
+def comparison_agent(df, comparison_chain):
+    return comparison_chain.invoke({"hospitals_table": df.to_markdown(index=False)})
+
+
+def recommendation_agent(report, budget, specialist, recommendation_chain):
+    return recommendation_chain.invoke({"report": report, "budget": budget, "specialist": specialist})
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 6b — Tool-using autonomous agent
+# ────────────────────────────────────────────────────────────────────────
+@st.cache_resource(show_spinner=False)
+def build_tool_agent(_gemini_key, _tavily_key):
+    from langchain_core.tools import tool
+    from langchain.agents import create_agent
+
+    llm = get_llm(_gemini_key)
+    tavily_client = get_tavily_client(_tavily_key)
+    geolocator = get_geolocator()
+    comparison_chain, _ = build_chains(llm)
+
+    @tool
+    def search_hospitals_tool(specialist: str, city: str) -> str:
+        """Search the web for hospitals and doctors of a given specialist in a given city.
+        Returns a markdown table of results."""
+        results, _ = places_agent(specialist, city, tavily_client, geolocator)
+        if not results:
+            return "No results found."
+        return pd.DataFrame(results).to_markdown(index=False)
+
+    @tool
+    def compare_hospitals_tool(hospitals_markdown_table: str) -> str:
+        """Compare hospitals/doctors given a markdown table of search results.
+        Returns a comparison summary with a recommended best option."""
+        return comparison_chain.invoke({"hospitals_table": hospitals_markdown_table})
+
+    return create_agent(
+        model=llm,
+        tools=[search_hospitals_tool, compare_hospitals_tool],
+        system_prompt=(
+            "You are a medical appointment assistant. When asked to find and compare "
+            "hospitals or doctors, first use search_hospitals_tool, then use "
+            "compare_hospitals_tool on those results. Always end with a clear recommendation "
+            "and a disclaimer that you are not a substitute for professional medical advice."
+        ),
+    )
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 7 — Booking Guide
+# ────────────────────────────────────────────────────────────────────────
+def booking_agent(specialist, city):
+    return [
+        f"🏥 Visit a hospital or clinic that has a {specialist} in {city}.",
+        "📞 Call the hospital to confirm the doctor's availability.",
+        "📅 Book an appointment through the hospital website or by phone.",
+        "🪪 Carry a valid ID proof.",
+        "📄 Carry previous prescriptions, reports, or test results (if any).",
+        "💳 Carry your payment method or health insurance card (if applicable).",
+        "⏰ Reach the hospital 15–20 minutes before your appointment.",
+        "👨‍⚕️ Follow the doctor's instructions after the consultation.",
+    ]
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 9 — Map Agent
+# ────────────────────────────────────────────────────────────────────────
+def map_agent(city, coords):
+    lat, lon = coords
+    m = folium.Map(location=[lat, lon], zoom_start=12)
+    folium.Marker(
+        [lat, lon],
+        popup=f"📍 {city}",
+        tooltip=city,
+        icon=folium.Icon(color="red", icon="plus"),
+    ).add_to(m)
+    return m
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Agent 10 — PDF Export
+# ────────────────────────────────────────────────────────────────────────
+def export_pdf(text):
+    from reportlab.platypus import SimpleDocTemplate, Paragraph
+    from reportlab.lib.styles import getSampleStyleSheet
+
+    buffer = io.BytesIO()
+    styles = getSampleStyleSheet()
+    doc = SimpleDocTemplate(buffer)
+    story = [Paragraph("<b>Healthcare Report</b>", styles["Heading1"])]
+    for line in text.split("\n"):
+        safe_line = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        story.append(Paragraph(safe_line, styles["BodyText"]))
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Main UI — Tabs
+# ────────────────────────────────────────────────────────────────────────
+tab1, tab2 = st.tabs(["🔎 Find & Compare", "🤖 Ask the Agent Directly"])
+
+# ---- Tab 1: guided step-by-step pipeline -------------------------------
+with tab1:
+    with st.form("search_form"):
+        col1, col2 = st.columns(2)
+        with col1:
+            symptom = st.text_input("🤒 Symptom", placeholder="e.g. chest pain, headache, fever")
+        with col2:
+            city = st.text_input("📍 City", placeholder="e.g. Delhi")
+        budget = st.text_input("💰 Budget (optional, ₹)", placeholder="e.g. 1000")
+        submitted = st.form_submit_button("Find Doctors", type="primary", disabled=not keys_ready)
+
+    if submitted:
+        if not symptom or not city:
+            st.warning("Please enter at least a symptom and a city.")
+        else:
+            llm = get_llm(gemini_key)
+            tavily_client = get_tavily_client(tavily_key)
+            geolocator = get_geolocator()
+            comparison_chain, recommendation_chain = build_chains(llm)
+
+            query = query_agent(symptom, city, budget)
+            specialist = symptom_agent(query["symptom"])
+            st.success(f"✅ Recommended Specialist: **{specialist}**")
+
+            with st.spinner("Searching nearby hospitals and doctors..."):
+                results, coords = places_agent(specialist, query["city"], tavily_client, geolocator)
+
+            if not results:
+                st.error("❌ No hospitals found — check the city name and try again.")
+            else:
+                df = pd.DataFrame(results)
+                st.subheader("🏥 Search Results")
+                st.dataframe(df[["Name", "Rating", "Address", "URL"]], use_container_width=True)
+
+                with st.spinner("Comparing hospitals..."):
+                    comparison = comparison_agent(df, comparison_chain)
+                st.subheader("🏥 Hospital Comparison")
+                st.markdown(comparison)
+
+                with st.spinner("Generating recommendation..."):
+                    recommendation = recommendation_agent(comparison, budget or "Not specified", specialist, recommendation_chain)
+                st.subheader("⭐ Final Recommendation")
+                st.markdown(recommendation)
+
+                st.subheader("📅 Booking Guide")
+                for step in booking_agent(specialist, query["city"]):
+                    st.markdown(f"- {step}")
+
+                if coords:
+                    st.subheader("🗺️ Map")
+                    m = map_agent(query["city"], coords)
+                    components.html(m._repr_html_(), height=400)
+
+                st.subheader("📄 Export Report")
+                pdf_buffer = export_pdf(recommendation)
+                st.download_button(
+                    "Download Recommendation as PDF",
+                    data=pdf_buffer,
+                    file_name="Healthcare_Report.pdf",
+                    mime="application/pdf",
+                )
+
+                st.subheader("💊 Medicine Reminder (optional)")
+                with st.form("reminder_form"):
+                    med_name = st.text_input("Medicine Name")
+                    med_dosage = st.text_input("Dosage (e.g. 1 tablet)")
+                    med_freq = st.text_input("Frequency (e.g. Morning & Night)")
+                    reminder_submitted = st.form_submit_button("Set Reminder")
+                if reminder_submitted:
+                    if med_name:
+                        st.info(
+                            f"💊 **{med_name}** — {med_dosage or 'dosage not specified'}, "
+                            f"{med_freq or 'timing not specified'}.\n\n"
+                            "⚠️ Remember to take your medicine exactly as prescribed by your doctor."
+                        )
+                    else:
+                        st.warning("Enter a medicine name to set a reminder.")
+
+    elif not keys_ready:
+        st.caption("Fill in your API keys in the sidebar, then this form will unlock.")
+
+# ---- Tab 2: free-form autonomous tool-using agent ----------------------
+with tab2:
+    st.caption("The agent decides on its own when to search and when to compare — no fixed step order.")
+    user_query = st.text_area(
+        "Ask the assistant",
+        placeholder="e.g. Find and compare the best Cardiologist hospitals in Mumbai.",
+    )
+    ask = st.button("Ask Agent", type="primary", disabled=not keys_ready)
+    if ask:
+        if not user_query.strip():
+            st.warning("Type a question first.")
+        else:
+            with st.spinner("Agent is thinking, searching, and comparing..."):
+                agent = build_tool_agent(gemini_key, tavily_key)
+                response = agent.invoke({"messages": [{"role": "user", "content": user_query}]})
+                final_message = response["messages"][-1]
+            st.markdown(extract_text(final_message.content))
+    elif not keys_ready:
+        st.caption("Fill in your API keys in the sidebar, then this box will unlock.")
+
+st.divider()
+st.caption("⚠️ This project is for educational purposes only and does not constitute medical advice.")
