@@ -1,0 +1,10 @@
+streamlit
+pandas
+tabulate
+folium
+geopy
+tavily-python
+reportlab
+langchain>=1.0
+langchain-google-genai
+langchain-community
