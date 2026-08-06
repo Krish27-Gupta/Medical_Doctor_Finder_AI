@@ -97,12 +97,23 @@ def symptom_agent(symptom):
     return SPECIALISTS.get(symptom.lower().strip(), "General Physician")
 
 
-# ────────────────────────────────────────────────────────────────────────
-# Agent 3 — Search / Places Agent (Tavily)
-# ────────────────────────────────────────────────────────────────────────
+# Agent 3
+
+
+from geopy.exc import GeocoderUnavailable, GeocoderTimedOut
+
 def places_agent(specialist, city, tavily_client, geolocator):
-    location = geolocator.geocode(city)
-    if not location:
+    try:
+        location = geolocator.geocode(city)
+    except (GeocoderUnavailable, GeocoderTimedOut):
+        st.error("Location service is temporarily unavailable. Please try again later.")
+        return [], None
+    except Exception as e:
+        st.error(f"Geocoding failed: {e}")
+        return [], None
+
+    if location is None:
+        st.warning("City not found.")
         return [], None
 
     query = f"Best {specialist} hospitals and doctors in {city}"
@@ -117,8 +128,8 @@ def places_agent(specialist, city, tavily_client, geolocator):
             "URL": item.get("url", ""),
             "Content": item.get("content", ""),
         })
-    return results, (location.latitude, location.longitude)
 
+    return results, (location.latitude, location.longitude)
 
 # ────────────────────────────────────────────────────────────────────────
 # Agent 5 & 6 — Comparison / Recommendation chains (built once LLM is ready)
