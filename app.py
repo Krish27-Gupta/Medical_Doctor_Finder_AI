@@ -67,7 +67,7 @@ if not keys_ready:
 @st.cache_resource(show_spinner=False)
 def get_llm(_gemini_key):
     from langchain_groq import ChatGroq
-    return ChatGroq(model="qwen/qwen3.6-27b", api_key = _gemini_key)
+    return ChatGroq(model="qwen/qwen3.8-27b", api_key = _gemini_key)
 
 
 @st.cache_resource(show_spinner=False)
