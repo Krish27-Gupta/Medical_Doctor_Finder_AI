@@ -66,8 +66,8 @@ if not keys_ready:
 # ── Lazy resources (need API keys / are heavy) ──────────────────────────
 @st.cache_resource(show_spinner=False)
 def get_llm(_gemini_key):
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    return ChatGoogleGenerativeAI(model="gemini-3.5-flash", google_api_key=_gemini_key)
+    from langchain_groq import ChatGroq
+    return ChatGroq(model="qwen/qwen3.6-27b", api_key = _gemini_key)
 
 
 @st.cache_resource(show_spinner=False)
