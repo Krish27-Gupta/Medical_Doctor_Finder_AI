@@ -67,7 +67,7 @@ if not keys_ready:
 @st.cache_resource(show_spinner=False)
 def get_llm(_gemini_key):
     from langchain_google_genai import ChatGoogleGenerativeAI
-    return ChatGoogleGenerativeAI(model="gemini-3.5-flash-lite", gemini_api_key = _gemini_key)
+    return ChatGoogleGenerativeAI(model="gemini-3.5-flash", gemini_api_key = _gemini_key)
 
 
 @st.cache_resource(show_spinner=False)
