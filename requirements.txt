@@ -8,3 +8,4 @@ reportlab
 langchain>=1.0
 langchain-google-genai
 langchain-community
+langchain-groq
